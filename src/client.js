@@ -502,9 +502,7 @@ module.exports = class IrcClient extends EventEmitter {
     }
 
     /**
-     * Send a message, optionally with a labeled-response label.
-     * When options.label is true and the cap is enabled, a label tag is
-     * attached to the first block sent. Returns { label } or {}.
+     * Returns { label } or {}, dependinng on if a label is passed via options.
      */
     sendMessage(commandName, target, message, tags, options) {
         const result = {};
