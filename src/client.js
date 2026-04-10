@@ -501,13 +501,10 @@ module.exports = class IrcClient extends EventEmitter {
         this.raw('NICK', nick);
     }
 
-    /**
-     * Returns { label } or {}, dependinng on if a label is passed via options.
-     */
     sendMessage(commandName, target, message, tags, options) {
-        const result = {};
         const label_requested = options && options.label;
         let label_applied = false;
+        const use_tags = label_requested || (tags && Object.keys(tags).length);
 
         const lines = message
             .split(/\r\n|\n|\r/)
@@ -526,20 +523,22 @@ module.exports = class IrcClient extends EventEmitter {
             ];
 
             blocks.forEach(block => {
-                const msg = new IrcMessage(commandName, target, block);
-                msg.tags = Object.assign(Object.create(null), tags || {});
+                if (use_tags) {
+                    const msg = new IrcMessage(commandName, target, block);
+                    msg.tags = Object.assign(Object.create(null), tags || {});
 
-                // Only label the first block — the server responds once per label
-                if (label_requested && !label_applied) {
-                    result.label = this._applyLabel(msg.tags);
-                    label_applied = true;
+                    // Only label the first block — the server responds once per label
+                    if (label_requested && !label_applied) {
+                        this._applyLabel(msg.tags);
+                        label_applied = true;
+                    }
+
+                    this.raw(msg);
+                } else {
+                    this.raw(commandName, target, block);
                 }
-
-                this.raw(msg);
             });
         });
-
-        return result;
     }
 
     say(target, message, tags, options) {
@@ -726,7 +725,6 @@ module.exports = class IrcClient extends EventEmitter {
 
     action(target, message, options) {
         const that = this;
-        const result = {};
         const label_requested = options && options.label;
         let label_applied = false;
 
@@ -746,7 +744,7 @@ module.exports = class IrcClient extends EventEmitter {
                 const ctcpMsg = String.fromCharCode(1) + commandName + ' ' + block + String.fromCharCode(1);
                 const msg = new IrcMessage('PRIVMSG', target, ctcpMsg);
                 msg.tags = Object.create(null);
-                result.label = that._applyLabel(msg.tags);
+                that._applyLabel(msg.tags);
                 label_applied = true;
                 that.raw(msg);
             } else {
@@ -754,8 +752,7 @@ module.exports = class IrcClient extends EventEmitter {
             }
         });
 
-        result.blocks = blocks;
-        return result;
+        return blocks;
     }
 
     whois(target, _cb) {
