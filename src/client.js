@@ -437,42 +437,18 @@ module.exports = class IrcClient extends EventEmitter {
     }
 
     /**
-     * Send a message with a labeled-response label tag.
-     * Returns the label string used, or null if labeled-response is not enabled.
+     * If labeled-response is enabled, generate a label, attach it to the
+     * tags object, and register it as pending. Returns the label string,
+     * or null if the cap is not enabled.
      */
-    labeledRaw(input) {
+    _applyLabel(tags) {
         if (!this.network.cap.isEnabled('labeled-response')) {
-            this.raw.apply(this, arguments);
             return null;
         }
 
         const label = this._nextLabel();
-
-        let msg;
-        if (input instanceof IrcMessage) {
-            msg = input;
-        } else {
-            const raw_str = this.rawString.apply(this, arguments);
-            const parts = raw_str.split(' ');
-            const command = parts[0];
-            const params = [];
-            for (let i = 1; i < parts.length; i++) {
-                if (parts[i].startsWith(':')) {
-                    params.push(parts.slice(i).join(' ').substring(1));
-                    break;
-                }
-                params.push(parts[i]);
-            }
-            msg = new IrcMessage(command, ...params);
-        }
-
-        if (!msg.tags) {
-            msg.tags = Object.create(null);
-        }
-        msg.tags.label = label;
-
+        tags.label = label;
         this._pendingLabels.set(label, { time: Date.now() });
-        this.raw(msg);
         return label;
     }
 
@@ -488,10 +464,9 @@ module.exports = class IrcClient extends EventEmitter {
             }
             this._pendingLabels.delete(label);
         }
-        this.emit('labeled response', {
-            label: label,
-            ...data,
-        });
+
+        const event = Object.assign({ label: label }, data);
+        this.emit('labeled response', event);
     }
 
     rawString(input) {
@@ -526,7 +501,16 @@ module.exports = class IrcClient extends EventEmitter {
         this.raw('NICK', nick);
     }
 
-    sendMessage(commandName, target, message, tags) {
+    /**
+     * Send a message, optionally with a labeled-response label.
+     * When options.label is true and the cap is enabled, a label tag is
+     * attached to the first block sent. Returns { label } or {}.
+     */
+    sendMessage(commandName, target, message, tags, options) {
+        const result = {};
+        const label_requested = options && options.label;
+        let label_applied = false;
+
         const lines = message
             .split(/\r\n|\n|\r/)
             .filter(i => i);
@@ -544,63 +528,28 @@ module.exports = class IrcClient extends EventEmitter {
             ];
 
             blocks.forEach(block => {
-                if (tags && Object.keys(tags).length) {
-                    const msg = new IrcMessage(commandName, target, block);
-                    msg.tags = tags;
-                    this.raw(msg);
-                } else {
-                    this.raw(commandName, target, block);
+                const msg = new IrcMessage(commandName, target, block);
+                msg.tags = Object.assign(Object.create(null), tags || {});
+
+                // Only label the first block — the server responds once per label
+                if (label_requested && !label_applied) {
+                    result.label = this._applyLabel(msg.tags);
+                    label_applied = true;
                 }
+
+                this.raw(msg);
             });
         });
+
+        return result;
     }
 
-    say(target, message, tags) {
-        return this.sendMessage('PRIVMSG', target, message, tags);
+    say(target, message, tags, options) {
+        return this.sendMessage('PRIVMSG', target, message, tags, options);
     }
 
-    /**
-     * Send a PRIVMSG with a labeled-response label.
-     * Returns the label string if labeled-response is enabled, null otherwise.
-     */
-    labeledSay(target, message, tags) {
-        if (!this.network.cap.isEnabled('labeled-response')) {
-            this.say(target, message, tags);
-            return null;
-        }
-
-        const label = this._nextLabel();
-        const msg = new IrcMessage('PRIVMSG', target, message);
-        msg.tags = Object.assign(Object.create(null), tags || {});
-        msg.tags.label = label;
-
-        this._pendingLabels.set(label, { time: Date.now() });
-        this.raw(msg);
-        return label;
-    }
-
-    /**
-     * Send an ACTION with a labeled-response label.
-     * Returns the label string if labeled-response is enabled, null otherwise.
-     */
-    labeledAction(target, message) {
-        if (!this.network.cap.isEnabled('labeled-response')) {
-            this.action(target, message);
-            return null;
-        }
-
-        const label = this._nextLabel();
-        const msg = new IrcMessage('PRIVMSG', target, '\x01ACTION ' + message + '\x01');
-        msg.tags = Object.create(null);
-        msg.tags.label = label;
-
-        this._pendingLabels.set(label, { time: Date.now() });
-        this.raw(msg);
-        return label;
-    }
-
-    notice(target, message, tags) {
-        return this.sendMessage('NOTICE', target, message, tags);
+    notice(target, message, tags, options) {
+        return this.sendMessage('NOTICE', target, message, tags, options);
     }
 
     tagmsg(target, tags = {}) {
@@ -777,8 +726,11 @@ module.exports = class IrcClient extends EventEmitter {
         );
     }
 
-    action(target, message) {
+    action(target, message, options) {
         const that = this;
+        const result = {};
+        const label_requested = options && options.label;
+        let label_applied = false;
 
         // Maximum length of target + message we can send to the IRC server is 500 characters
         // but we need to leave extra room for the sender prefix so the entire message can
@@ -792,10 +744,20 @@ module.exports = class IrcClient extends EventEmitter {
         const blocks = [...lineBreak(message, { bytes: blockLength, allowBreakingWords: true, allowBreakingGraphemes: true })];
 
         blocks.forEach(function(block) {
-            that.ctcpRequest(target, commandName, block);
+            if (label_requested && !label_applied) {
+                const ctcpMsg = String.fromCharCode(1) + commandName + ' ' + block + String.fromCharCode(1);
+                const msg = new IrcMessage('PRIVMSG', target, ctcpMsg);
+                msg.tags = Object.create(null);
+                result.label = that._applyLabel(msg.tags);
+                label_applied = true;
+                that.raw(msg);
+            } else {
+                that.ctcpRequest(target, commandName, block);
+            }
         });
 
-        return blocks;
+        result.blocks = blocks;
+        return result;
     }
 
     whois(target, _cb) {
