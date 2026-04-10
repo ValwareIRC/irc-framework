@@ -73,6 +73,10 @@ module.exports = class IrcClient extends EventEmitter {
     createStructure() {
         const client = this;
 
+        // Labeled-response tracking
+        client._labelCounter = 0;
+        client._pendingLabels = new Map();
+
         // Provides middleware hooks for either raw IRC commands or the easier to use parsed commands
         client.raw_middleware = new MiddlewareHandler();
         client.parsed_middleware = new MiddlewareHandler();
@@ -120,6 +124,10 @@ module.exports = class IrcClient extends EventEmitter {
             client.network.cap.requested = [];
             client.network.cap.enabled = [];
             client.network.cap.available.clear();
+
+            // Clear any pending labeled-response entries from the previous connection
+            client._pendingLabels.clear();
+            client._labelCounter = 0;
 
             client.command_handler.resetCache();
         });
@@ -419,6 +427,73 @@ module.exports = class IrcClient extends EventEmitter {
         }
     }
 
+    /**
+     * Generate the next label value for labeled-response.
+     * Returns a short opaque string, max 64 bytes per spec.
+     */
+    _nextLabel() {
+        this._labelCounter = (this._labelCounter + 1) % 1000000;
+        return 'L' + this._labelCounter;
+    }
+
+    /**
+     * Send a message with a labeled-response label tag.
+     * Returns the label string used, or null if labeled-response is not enabled.
+     */
+    labeledRaw(input) {
+        if (!this.network.cap.isEnabled('labeled-response')) {
+            this.raw.apply(this, arguments);
+            return null;
+        }
+
+        const label = this._nextLabel();
+
+        let msg;
+        if (input instanceof IrcMessage) {
+            msg = input;
+        } else {
+            const raw_str = this.rawString.apply(this, arguments);
+            const parts = raw_str.split(' ');
+            const command = parts[0];
+            const params = [];
+            for (let i = 1; i < parts.length; i++) {
+                if (parts[i].startsWith(':')) {
+                    params.push(parts.slice(i).join(' ').substring(1));
+                    break;
+                }
+                params.push(parts[i]);
+            }
+            msg = new IrcMessage(command, ...params);
+        }
+
+        if (!msg.tags) {
+            msg.tags = Object.create(null);
+        }
+        msg.tags.label = label;
+
+        this._pendingLabels.set(label, { time: Date.now() });
+        this.raw(msg);
+        return label;
+    }
+
+    /**
+     * Resolve a pending labeled-response.
+     * Called by the command handler when a labeled response arrives.
+     */
+    _resolvePendingLabel(label, data) {
+        const pending = this._pendingLabels.get(label);
+        if (pending) {
+            if (pending.timer) {
+                clearTimeout(pending.timer);
+            }
+            this._pendingLabels.delete(label);
+        }
+        this.emit('labeled response', {
+            label: label,
+            ...data,
+        });
+    }
+
     rawString(input) {
         let args;
 
@@ -482,6 +557,46 @@ module.exports = class IrcClient extends EventEmitter {
 
     say(target, message, tags) {
         return this.sendMessage('PRIVMSG', target, message, tags);
+    }
+
+    /**
+     * Send a PRIVMSG with a labeled-response label.
+     * Returns the label string if labeled-response is enabled, null otherwise.
+     */
+    labeledSay(target, message, tags) {
+        if (!this.network.cap.isEnabled('labeled-response')) {
+            this.say(target, message, tags);
+            return null;
+        }
+
+        const label = this._nextLabel();
+        const msg = new IrcMessage('PRIVMSG', target, message);
+        msg.tags = Object.assign(Object.create(null), tags || {});
+        msg.tags.label = label;
+
+        this._pendingLabels.set(label, { time: Date.now() });
+        this.raw(msg);
+        return label;
+    }
+
+    /**
+     * Send an ACTION with a labeled-response label.
+     * Returns the label string if labeled-response is enabled, null otherwise.
+     */
+    labeledAction(target, message) {
+        if (!this.network.cap.isEnabled('labeled-response')) {
+            this.action(target, message);
+            return null;
+        }
+
+        const label = this._nextLabel();
+        const msg = new IrcMessage('PRIVMSG', target, '\x01ACTION ' + message + '\x01');
+        msg.tags = Object.create(null);
+        msg.tags.label = label;
+
+        this._pendingLabels.set(label, { time: Date.now() });
+        this.raw(msg);
+        return label;
     }
 
     notice(target, message, tags) {
